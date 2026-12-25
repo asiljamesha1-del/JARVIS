@@ -1,0 +1,262 @@
+name: Build LGPL-Only PyAV Wheel (Windows x64)
+
+# Manual trigger only so untrusted pull requests never execute native builds.
+on:
+  workflow_dispatch:
+    inputs:
+      ffmpeg_version:
+        description: "FFmpeg release tag (e.g., 8.0.1)"
+        required: true
+        type: string
+        default: "8.0.1"
+      ffmpeg_sha256:
+        description: "Verified SHA-256 of ffmpeg-<version>.tar.xz (required; fails closed if empty)"
+        required: true
+        type: string
+      pyav_version:
+        description: "PyAV release version on PyPI (e.g., 18.1.1)"
+        required: true
+        type: string
+        default: "18.1.1"
+      pyav_sha256:
+        description: "Expected SHA-256 of PyPI sdist av-<version>.tar.gz (verified live against PyPI JSON API)"
+        required: true
+        type: string
+        default: "2e364c39521e10a1599c3cffad3f1039999fe727f56bd8545746beb311a060a2"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lgpl-pyav-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-lgpl-pyav:
+    name: Build & Audit LGPL-Only PyAV (Windows x64, Python 3.12)
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    defaults:
+      run:
+        shell: pwsh
+
+    env:
+      FFMPEG_INSTALL_DIR: C:\jarvis-lgpl-ffmpeg
+      BUILD_ROOT: C:\jarvis-lgpl-src
+      LOG_DIR: ${{ runner.temp }}\lgpl-pyav-logs
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12 (x64)
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+
+      - name: Set up MSYS2 MinGW64 toolchain
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkg-config
+            mingw-w64-x86_64-nasm
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-binutils
+            gnupg
+            make
+            diffutils
+            tar
+            xz
+
+      - name: Validate pinned SHA-256 inputs (fail closed)
+        env:
+          FFMPEG_SHA256: ${{ inputs.ffmpeg_sha256 }}
+          PYAV_SHA256: ${{ inputs.pyav_sha256 }}
+        run: |
+          if ($env:FFMPEG_SHA256 -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'ffmpeg_sha256 must be a verified 64-character hex SHA-256 digest.'
+          }
+          if ($env:PYAV_SHA256 -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'pyav_sha256 must be a verified 64-character hex SHA-256 digest.'
+          }
+          New-Item -ItemType Directory -Force -Path $env:BUILD_ROOT, $env:LOG_DIR | Out-Null
+
+      - name: Download FFmpeg archive, signature, and signing key
+        env:
+          FFMPEG_VERSION: ${{ inputs.ffmpeg_version }}
+        run: |
+          $ffmpegUrl = "https://ffmpeg.org/releases/ffmpeg-$($env:FFMPEG_VERSION).tar.xz"
+          $ffmpegSigUrl = "$ffmpegUrl.asc"
+          $ffmpegKeyUrl = "https://ffmpeg.org/ffmpeg-devel.asc"
+          $ffmpegTar = Join-Path $env:BUILD_ROOT "ffmpeg-$($env:FFMPEG_VERSION).tar.xz"
+          Invoke-WebRequest -Uri $ffmpegUrl -OutFile $ffmpegTar
+          Invoke-WebRequest -Uri $ffmpegSigUrl -OutFile "$ffmpegTar.asc"
+          Invoke-WebRequest -Uri $ffmpegKeyUrl -OutFile (Join-Path $env:BUILD_ROOT 'ffmpeg-devel.asc')
+
+      - name: Verify FFmpeg GPG signature against official fingerprint
+        shell: msys2 {0}
+        env:
+          FFMPEG_VERSION: ${{ inputs.ffmpeg_version }}
+        run: |
+          set -euo pipefail
+          EXPECTED_FPR="FCF986EA15E6E293A5644F10B4322F04D67658D8"
+          GPGHOME="$(mktemp -d)"
+          trap 'rm -rf "$GPGHOME"' EXIT
+          chmod 700 "$GPGHOME"
+          gpg --homedir "$GPGHOME" --batch --import "/c/jarvis-lgpl-src/ffmpeg-devel.asc"
+          STATUS_OUT="$(gpg --homedir "$GPGHOME" --batch --status-fd=1 --verify \
+            "/c/jarvis-lgpl-src/ffmpeg-${FFMPEG_VERSION}.tar.xz.asc" \
+            "/c/jarvis-lgpl-src/ffmpeg-${FFMPEG_VERSION}.tar.xz")"
+          echo "$STATUS_OUT"
+          echo "$STATUS_OUT" | grep -q "^\[GNUPG:\] VALIDSIG ${EXPECTED_FPR} " || {
+            echo "ERROR: FFmpeg GPG signature did not match expected fingerprint ${EXPECTED_FPR}" >&2
+            exit 1
+          }
+
+      - name: Verify authenticated FFmpeg SHA-256 and download PyAV PyPI sdist
+        env:
+          FFMPEG_VERSION: ${{ inputs.ffmpeg_version }}
+          FFMPEG_SHA256: ${{ inputs.ffmpeg_sha256 }}
+          PYAV_VERSION: ${{ inputs.pyav_version }}
+          PYAV_SHA256: ${{ inputs.pyav_sha256 }}
+        run: |
+          $ffmpegUrl = "https://ffmpeg.org/releases/ffmpeg-$($env:FFMPEG_VERSION).tar.xz"
+          $ffmpegTar = Join-Path $env:BUILD_ROOT "ffmpeg-$($env:FFMPEG_VERSION).tar.xz"
+          $actualFfmpeg = (Get-FileHash -Path $ffmpegTar -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualFfmpeg -ne $env:FFMPEG_SHA256.ToLowerInvariant()) {
+            throw "FFmpeg SHA-256 mismatch after GPG verification: expected $($env:FFMPEG_SHA256), got $actualFfmpeg"
+          }
+
+          $pypiApiUrl = "https://pypi.org/pypi/av/$($env:PYAV_VERSION)/json"
+          $pypiMeta = Invoke-RestMethod -Uri $pypiApiUrl
+          $expectedFilename = "av-$($env:PYAV_VERSION).tar.gz"
+          $sdist = $pypiMeta.urls | Where-Object {
+            $_.packagetype -eq 'sdist' -and $_.filename -eq $expectedFilename
+          } | Select-Object -First 1
+          if (-not $sdist) {
+            throw "Expected PyPI sdist '$expectedFilename' not found at $pypiApiUrl"
+          }
+          if (-not $sdist.url.StartsWith('https://files.pythonhosted.org/')) {
+            throw "Unexpected PyPI sdist host URL: $($sdist.url)"
+          }
+          $pypiSha256 = [string]$sdist.digests.sha256
+          if ($pypiSha256.ToLowerInvariant() -ne $env:PYAV_SHA256.ToLowerInvariant()) {
+            throw "PyPI metadata SHA-256 mismatch: expected $($env:PYAV_SHA256), PyPI reports $pypiSha256"
+          }
+
+          $pyavTar = Join-Path $env:BUILD_ROOT $expectedFilename
+          Invoke-WebRequest -Uri $sdist.url -OutFile $pyavTar
+          $actualPyav = (Get-FileHash -Path $pyavTar -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualPyav -ne $pypiSha256.ToLowerInvariant()) {
+            throw "PyAV sdist SHA-256 mismatch: expected $pypiSha256, got $actualPyav"
+          }
+
+          @(
+            "ffmpeg_version=$($env:FFMPEG_VERSION)"
+            "ffmpeg_url=$ffmpegUrl"
+            "ffmpeg_sig_url=$ffmpegUrl.asc"
+            "ffmpeg_expected_gpg_fpr=FCF986EA15E6E293A5644F10B4322F04D67658D8"
+            "ffmpeg_authenticated_sha256=$actualFfmpeg"
+            "pyav_version=$($env:PYAV_VERSION)"
+            "pyav_pypi_api=$pypiApiUrl"
+            "pyav_sdist_filename=$expectedFilename"
+            "pyav_sdist_url=$($sdist.url)"
+            "pyav_sha256=$actualPyav"
+          ) | Set-Content -Path (Join-Path $env:LOG_DIR 'source-provenance.txt') -Encoding UTF8
+
+      - name: Extract source archives
+        env:
+          FFMPEG_VERSION: ${{ inputs.ffmpeg_version }}
+          PYAV_VERSION: ${{ inputs.pyav_version }}
+        run: |
+          tar -xf (Join-Path $env:BUILD_ROOT "ffmpeg-$($env:FFMPEG_VERSION).tar.xz") -C $env:BUILD_ROOT
+          tar -xf (Join-Path $env:BUILD_ROOT "av-$($env:PYAV_VERSION).tar.gz") -C $env:BUILD_ROOT
+
+      - name: Build minimal LGPL-2.1+ FFmpeg (MSYS2 MinGW64)
+        shell: msys2 {0}
+        env:
+          FFMPEG_VERSION: ${{ inputs.ffmpeg_version }}
+        run: |
+          set -euo pipefail
+          SRC="/c/jarvis-lgpl-src/ffmpeg-${FFMPEG_VERSION}"
+          LOG_DIR_POSIX="$(cygpath -u "$LOG_DIR")"
+          SCRIPT="$(pwd)/packaging/lgpl_build/build_ffmpeg_lgpl.sh"
+          bash "$SCRIPT" "$SRC" "/c/jarvis-lgpl-ffmpeg" 2>&1 | tee "$LOG_DIR_POSIX/ffmpeg-build.log"
+
+      - name: Build PyAV wheel in isolated Python 3.12 venv
+        env:
+          PYAV_VERSION: ${{ inputs.pyav_version }}
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP 'pyav-build-venv'
+          python -m venv $venv
+          $py = Join-Path $venv 'Scripts\python.exe'
+          & $py -m pip install --upgrade pip setuptools wheel build cython pefile numpy
+          & $py -m pip install --no-deps faster-whisper==1.2.1
+          $env:PKG_CONFIG_PATH = "$($env:FFMPEG_INSTALL_DIR)\lib\pkgconfig"
+          $env:PATH = "$($env:FFMPEG_INSTALL_DIR)\bin;$($env:PATH)"
+          $pyavSrc = Join-Path $env:BUILD_ROOT "av-$($env:PYAV_VERSION)"
+          $wheelDir = Join-Path $env:RUNNER_TEMP 'wheels'
+          New-Item -ItemType Directory -Force -Path $wheelDir | Out-Null
+          Push-Location $pyavSrc
+          try {
+            & $py setup.py build_ext --ffmpeg-dir=$env:FFMPEG_INSTALL_DIR bdist_wheel -d $wheelDir 2>&1 |
+              Tee-Object -FilePath (Join-Path $env:LOG_DIR 'pyav-build.log')
+          } finally {
+            Pop-Location
+          }
+          $wheel = Get-ChildItem -Path $wheelDir -Filter 'av-*.whl' | Select-Object -First 1
+          if (-not $wheel) {
+            throw 'Expected PyAV wheel was not produced.'
+          }
+          & $py -m pip install --force-reinstall --no-deps $wheel.FullName
+
+      - name: Run mandatory LGPL binary & PE import audit
+        run: |
+          $py = Join-Path $env:RUNNER_TEMP 'pyav-build-venv\Scripts\python.exe'
+          $env:PATH = "$($env:FFMPEG_INSTALL_DIR)\bin;$($env:PATH)"
+          & $py packaging\lgpl_build\audit_pyav_lgpl.py --dll-dir "$($env:FFMPEG_INSTALL_DIR)\bin" 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:LOG_DIR 'lgpl-audit.log')
+          if ($LASTEXITCODE -ne 0) {
+            throw 'LGPL binary audit failed.'
+          }
+
+      - name: Verify audio formats and faster-whisper compatibility
+        run: |
+          $py = Join-Path $env:RUNNER_TEMP 'pyav-build-venv\Scripts\python.exe'
+          $env:PATH = "$($env:FFMPEG_INSTALL_DIR)\bin;$($env:PATH)"
+          & $py packaging\lgpl_build\verify_audio_formats.py 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:LOG_DIR 'audio-verify.log')
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Audio format verification failed.'
+          }
+          & $py -c "import faster_whisper.audio; print('faster_whisper.audio import OK')"
+
+      - name: Record artifact SHA-256 hashes
+        run: |
+          $wheelDir = Join-Path $env:RUNNER_TEMP 'wheels'
+          Get-ChildItem -Path $wheelDir -Filter '*.whl' |
+            Get-FileHash -Algorithm SHA256 |
+            Format-Table -AutoSize |
+            Out-File -FilePath (Join-Path $env:LOG_DIR 'artifact-hashes.txt') -Encoding UTF8
+          Get-ChildItem -Path "$($env:FFMPEG_INSTALL_DIR)\bin" -Filter '*.dll' |
+            Get-FileHash -Algorithm SHA256 |
+            Format-Table -AutoSize |
+            Out-File -Append -FilePath (Join-Path $env:LOG_DIR 'artifact-hashes.txt') -Encoding UTF8
+
+      - name: Upload verified build artifacts (only after all audits pass)
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: lgpl-pyav-windows-x64-py312
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            ${{ runner.temp }}\wheels\*.whl
+            C:\jarvis-lgpl-ffmpeg\bin\*.dll
+            ${{ runner.temp }}\lgpl-pyav-logs\*

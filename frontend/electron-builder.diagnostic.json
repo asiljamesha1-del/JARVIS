@@ -1,0 +1,15 @@
+{
+  "appId": "org.projectjarvis.desktop.diagnostic",
+  "productName": "JARVIS Diagnostic",
+  "directories": {
+    "output": "diagnostic-release"
+  },
+  "files": [
+    "dist/**/*",
+    "electron/**/*",
+    "package.json"
+  ],
+  "extraMetadata": {
+    "main": "electron/diagnostic.cjs"
+  }
+}
