@@ -79,10 +79,11 @@ All verified present on disk:
 
 - `.github/workflows/lgpl-pyav-build.yml`
 - `packaging/lgpl_build/README.md`
-- `packaging/lgpl_build/build_ffmpeg_lgpl.sh`
+- `packaging/lgpl_build/build_ffmpeg_lgpl.sh` (LF line endings enforced via `.gitattributes`)
 - `packaging/lgpl_build/audit_pyav_lgpl.py`
 - `packaging/lgpl_build/verify_audio_formats.py`
 - `.gitignore`
+- `.gitattributes` (`*.sh text eol=lf`)
 - `.env.example`
 
 ---
