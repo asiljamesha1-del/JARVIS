@@ -28,9 +28,9 @@ cd "$FFMPEG_SRC_DIR"
   --enable-avcodec \
   --enable-avformat \
   --enable-swresample \
-  --disable-avdevice \
-  --disable-avfilter \
-  --disable-swscale \
+  --enable-avdevice \
+  --enable-avfilter \
+  --enable-swscale \
   --disable-everything \
   --enable-protocol=file,pipe \
   --enable-demuxer=wav,flac,ogg,matroska,mov,mp3,aac \
