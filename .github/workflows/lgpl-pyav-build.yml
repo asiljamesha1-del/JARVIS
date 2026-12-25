@@ -190,6 +190,144 @@ jobs:
           SCRIPT="$(pwd)/packaging/lgpl_build/build_ffmpeg_lgpl.sh"
           bash "$SCRIPT" "$SRC" "/c/jarvis-lgpl-ffmpeg" 2>&1 | tee "$LOG_DIR_POSIX/ffmpeg-build.log"
 
+      - name: Generate MSVC x64 import libraries from FFmpeg DLL exports
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binDir = Join-Path $env:FFMPEG_INSTALL_DIR 'bin'
+          $libDir = Join-Path $env:FFMPEG_INSTALL_DIR 'lib'
+          $logFile = Join-Path $env:LOG_DIR 'ffmpeg-implibs.log'
+
+          @(
+            '=== FFmpeg bin/ ==='
+            (Get-ChildItem -Path $binDir -File | Select-Object Name, Length | Out-String)
+            '=== FFmpeg lib/ (before) ==='
+            (Get-ChildItem -Path $libDir -File | Select-Object Name, Length | Out-String)
+          ) | Set-Content -Path $logFile -Encoding UTF8
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $vsInstall = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsInstall) {
+            throw 'Visual Studio C++ x64 Build Tools installation not found.'
+          }
+          $msvcToolsDir = Get-ChildItem -Path (Join-Path $vsInstall 'VC\Tools\MSVC') -Directory |
+            Sort-Object Name -Descending |
+            Select-Object -First 1
+          $hostBin = Join-Path $msvcToolsDir.FullName 'bin\Hostx64\x64'
+          $dumpbin = Join-Path $hostBin 'dumpbin.exe'
+          $libExe = Join-Path $hostBin 'lib.exe'
+          if (-not (Test-Path -LiteralPath $dumpbin) -or -not (Test-Path -LiteralPath $libExe)) {
+            throw "MSVC dumpbin.exe or lib.exe not found in $hostBin"
+          }
+
+          $expectedAnchors = [ordered]@{
+            avutil     = 'av_malloc'
+            avcodec    = 'avcodec_find_decoder'
+            avformat   = 'avformat_open_input'
+            swresample = 'swr_alloc'
+            avdevice   = 'avdevice_register_all'
+            avfilter   = 'avfilter_graph_alloc'
+            swscale    = 'sws_getContext'
+          }
+
+          foreach ($name in $expectedAnchors.Keys) {
+            $anchorSymbol = $expectedAnchors[$name]
+            $dllMatches = @(Get-ChildItem -Path $binDir -Filter "$name-*.dll" -File)
+            if ($dllMatches.Count -ne 1) {
+              throw "Expected exactly 1 FFmpeg runtime DLL matching '$name-*.dll' in $binDir, found $($dllMatches.Count): $($dllMatches.Name -join ', ')"
+            }
+            $dll = $dllMatches[0]
+            "Selected DLL for ${name}: $($dll.FullName) ($($dll.Length) bytes)" |
+              Tee-Object -FilePath $logFile -Append
+
+            $dependents = & $dumpbin /nologo /dependents $dll.FullName
+            if ($LASTEXITCODE -ne 0) {
+              throw "dumpbin /dependents failed for $($dll.FullName)"
+            }
+            @("=== Dependents of $($dll.Name) ===", ($dependents -join "`n")) |
+              Add-Content -Path $logFile -Encoding UTF8
+
+            $defPath = Join-Path $libDir "$name.def"
+            $outLib = Join-Path $libDir "$name.lib"
+            $dumpLines = & $dumpbin /nologo /exports $dll.FullName
+            if ($LASTEXITCODE -ne 0) {
+              throw "dumpbin /exports failed for $($dll.FullName)"
+            }
+
+            $exports = New-Object 'System.Collections.Generic.List[string]'
+            $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+            $inTable = $false
+            $sawHeader = $false
+            $sawSummary = $false
+            $nonameCount = 0
+
+            foreach ($line in $dumpLines) {
+              if (-not $inTable) {
+                if ($line -match '^\s+ordinal\s+hint\s+RVA\s+name\s*$') {
+                  $inTable = $true
+                  $sawHeader = $true
+                }
+                continue
+              }
+              if ($line -match '^\s+Summary\s*$') {
+                $sawSummary = $true
+                break
+              }
+              if ([string]::IsNullOrWhiteSpace($line)) {
+                continue
+              }
+              if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+(\S+)\s+\(forwarded to ([^)]+)\)\s*$') {
+                throw "Forwarded export detected in $($dll.Name) (fail-closed): $line"
+              }
+              if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)(?:\s+=\s+\S+)?\s*$') {
+                $sym = $matches[1]
+                if ($sym -eq '[NONAME]') {
+                  $nonameCount++
+                  continue
+                }
+                if (-not $seen.Add($sym)) {
+                  throw "Duplicate exported symbol '$sym' detected in $($dll.Name)"
+                }
+                $exports.Add($sym)
+                continue
+              }
+              throw "Unexpected line inside dumpbin /exports table for $($dll.Name): $line"
+            }
+
+            if (-not $sawHeader -or -not $sawSummary) {
+              throw "Incomplete dumpbin /exports output for $($dll.Name) (sawHeader=$sawHeader, sawSummary=$sawSummary)"
+            }
+            if ($exports.Count -eq 0) {
+              throw "No exported symbols found in $($dll.Name)"
+            }
+            if (-not $seen.Contains($anchorSymbol)) {
+              throw "Expected anchor symbol '$anchorSymbol' missing from exports of $($dll.Name)"
+            }
+
+            @("LIBRARY $($dll.Name)", 'EXPORTS') + ($exports | ForEach-Object { "  $_" }) |
+              Set-Content -Path $defPath -Encoding ASCII
+
+            & $libExe /nologo /machine:x64 "/def:$defPath" "/out:$outLib" 2>&1 |
+              Tee-Object -FilePath $logFile -Append
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $outLib) -or (Get-Item -LiteralPath $outLib).Length -eq 0) {
+              throw "Failed to generate MSVC import library $outLib"
+            }
+
+            $libHeaders = & $dumpbin /nologo /headers $outLib
+            if ($LASTEXITCODE -ne 0 -or -not ($libHeaders -match 'machine\s*\(x64\)|8664\s+machine\s*\(x64\)')) {
+              throw "Generated import library $outLib failed x64 machine header verification."
+            }
+            $libExports = & $dumpbin /nologo /exports $outLib
+            if ($LASTEXITCODE -ne 0 -or -not ($libExports -match [regex]::Escape($anchorSymbol))) {
+              throw "Generated import library $outLib is missing expected anchor symbol '$anchorSymbol'."
+            }
+
+            "Validated $outLib from $($dll.Name): arch=x64, exports=$($exports.Count), noname_skipped=$nonameCount, anchor=$anchorSymbol, bytes=$((Get-Item -LiteralPath $outLib).Length)" |
+              Tee-Object -FilePath $logFile -Append
+          }
+
       - name: Build PyAV wheel in isolated Python 3.12 venv
         env:
           PYAV_VERSION: ${{ inputs.pyav_version }}
