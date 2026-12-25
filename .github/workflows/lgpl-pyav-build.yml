@@ -44,7 +44,6 @@ jobs:
     env:
       FFMPEG_INSTALL_DIR: C:\jarvis-lgpl-ffmpeg
       BUILD_ROOT: C:\jarvis-lgpl-src
-      LOG_DIR: ${{ runner.temp }}\lgpl-pyav-logs
 
     steps:
       - name: Checkout repository
@@ -86,7 +85,8 @@ jobs:
           if ($env:PYAV_SHA256 -notmatch '^[0-9a-fA-F]{64}$') {
             throw 'pyav_sha256 must be a verified 64-character hex SHA-256 digest.'
           }
-          New-Item -ItemType Directory -Force -Path $env:BUILD_ROOT, $env:LOG_DIR | Out-Null
+          New-Item -ItemType Directory -Force -Path $env:BUILD_ROOT, (Join-Path $env:RUNNER_TEMP 'lgpl-pyav-logs') | Out-Null
+          "LOG_DIR=$(Join-Path $env:RUNNER_TEMP 'lgpl-pyav-logs')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
 
       - name: Download FFmpeg archive, signature, and signing key
         env:
