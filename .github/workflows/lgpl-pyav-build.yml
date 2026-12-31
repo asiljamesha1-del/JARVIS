@@ -58,6 +58,7 @@ jobs:
           architecture: "x64"
 
       - name: Set up MSYS2 MinGW64 toolchain
+        id: msys2
         uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
         with:
           msystem: MINGW64
@@ -328,6 +329,62 @@ jobs:
               Tee-Object -FilePath $logFile -Append
           }
 
+      - name: Diagnose and resolve MSYS2 MINGW64 runtime directory
+        run: |
+          $msys2Root = '${{ steps.msys2.outputs.msys2-location }}'
+          $mingw64Prefix = Join-Path $msys2Root 'mingw64'
+          $mingw64RuntimeDir = Join-Path $mingw64Prefix 'bin'
+          $ffmpegRuntimeDir = Join-Path $env:FFMPEG_INSTALL_DIR 'bin'
+
+          if ([string]::IsNullOrWhiteSpace($msys2Root)) {
+            throw 'msys2/setup-msys2 did not expose msys2-location.'
+          }
+          if (-not (Test-Path -LiteralPath $mingw64RuntimeDir -PathType Container)) {
+            throw "Resolved MINGW64 runtime directory not found: $mingw64RuntimeDir"
+          }
+          if (-not (Test-Path -LiteralPath $ffmpegRuntimeDir -PathType Container)) {
+            throw "FFmpeg runtime directory not found: $ffmpegRuntimeDir"
+          }
+
+          $runtimeDlls = @(Get-ChildItem -LiteralPath $mingw64RuntimeDir -Filter '*.dll' -File)
+          $ffmpegDlls = @(Get-ChildItem -LiteralPath $ffmpegRuntimeDir -Filter '*.dll' -File)
+          if ($runtimeDlls.Count -eq 0) {
+            throw "No MSYS2 MINGW64 runtime DLLs found in $mingw64RuntimeDir"
+          }
+          if ($ffmpegDlls.Count -eq 0) {
+            throw "No FFmpeg runtime DLLs found in $ffmpegRuntimeDir"
+          }
+
+          Write-Host "MSYS2 root: $msys2Root"
+          Write-Host "MINGW64 prefix: $mingw64Prefix"
+          Write-Host "MINGW64 runtime directory: $mingw64RuntimeDir"
+          Write-Host "FFmpeg runtime directory: $ffmpegRuntimeDir"
+          Write-Host "MINGW64 runtime DLL count: $($runtimeDlls.Count)"
+          Write-Host "FFmpeg runtime DLL count: $($ffmpegDlls.Count)"
+          "APPROVED_MINGW64_RUNTIME_DIR=$mingw64RuntimeDir" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding UTF8
+
+      - name: Confirm MINGW64 prefix from MSYS2 environment
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          MSYS2_ROOT="$(cygpath -w /)"
+          MINGW_PREFIX_WIN="$(cygpath -w "$MINGW_PREFIX")"
+          MINGW64_RUNTIME_DIR="$(cygpath -w "$MINGW_PREFIX/bin")"
+          CANONICAL_RUNTIME_DIR="${APPROVED_MINGW64_RUNTIME_DIR:-}"
+          test -d "$MINGW_PREFIX/bin"
+          test -n "$(find "$MINGW_PREFIX/bin" -maxdepth 1 -type f -iname '*.dll' -print -quit)"
+          test -n "$CANONICAL_RUNTIME_DIR"
+          if [[ "$MINGW64_RUNTIME_DIR" != "$CANONICAL_RUNTIME_DIR" ]]; then
+            echo "ERROR: MSYS2 MINGW64 runtime directory mismatch" >&2
+            echo "Canonical: $CANONICAL_RUNTIME_DIR" >&2
+            echo "MSYS2:     $MINGW64_RUNTIME_DIR" >&2
+            exit 1
+          fi
+          printf 'MSYS2 root: %s\n' "$MSYS2_ROOT"
+          printf 'MINGW64 prefix: %s\n' "$MINGW_PREFIX_WIN"
+          printf 'MINGW64 runtime directory: %s\n' "$MINGW64_RUNTIME_DIR"
+
       - name: Build PyAV wheel in isolated Python 3.12 venv
         env:
           PYAV_VERSION: ${{ inputs.pyav_version }}
@@ -359,13 +416,16 @@ jobs:
         run: |
           $py = Join-Path $env:RUNNER_TEMP 'pyav-build-venv\Scripts\python.exe'
           $env:PATH = "$($env:FFMPEG_INSTALL_DIR)\bin;$($env:PATH)"
-          $msys2Mingw64Bin = 'C:\msys64\mingw64\bin'
-          if (-not (Test-Path -LiteralPath $msys2Mingw64Bin -PathType Container)) {
-            throw "Required MSYS2 MINGW64 runtime directory not found: $msys2Mingw64Bin"
+          $approvedRuntimeDir = $env:APPROVED_MINGW64_RUNTIME_DIR
+          if ([string]::IsNullOrWhiteSpace($approvedRuntimeDir)) {
+            throw 'Approved MINGW64 runtime directory was not resolved.'
+          }
+          if (-not (Test-Path -LiteralPath $approvedRuntimeDir -PathType Container)) {
+            throw "Approved MINGW64 runtime directory not found: $approvedRuntimeDir"
           }
           & $py packaging\lgpl_build\audit_pyav_lgpl.py `
             --dll-dir "$($env:FFMPEG_INSTALL_DIR)\bin" `
-            --approved-runtime-dir $msys2Mingw64Bin 2>&1 |
+            --approved-runtime-dir $approvedRuntimeDir 2>&1 |
             Tee-Object -FilePath (Join-Path $env:LOG_DIR 'lgpl-audit.log')
           if ($LASTEXITCODE -ne 0) {
             throw 'LGPL binary audit failed.'

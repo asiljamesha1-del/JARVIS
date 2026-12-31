@@ -9,7 +9,7 @@ Checks:
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import importlib.util
 import os
 from pathlib import Path
@@ -71,6 +71,14 @@ def registered_dll_directory(dll_dir: Path):
         yield handle
     finally:
         close_dll_directory(handle)
+
+
+@contextmanager
+def registered_dll_directories(dll_dirs: Iterable[Path]):
+    with ExitStack() as stack:
+        for dll_dir in dll_dirs:
+            stack.enter_context(registered_dll_directory(dll_dir))
+        yield
 
 
 def load_pefile() -> object:
@@ -272,8 +280,17 @@ def main() -> int:
             print(f"AUDIT FAILED: DLL directory does not exist: {dll_dir}", file=sys.stderr)
             return 1
 
+        approved_runtime_dirs = [path.resolve() for path in args.approved_runtime_dir]
+        for directory in approved_runtime_dirs:
+            if not directory.is_dir():
+                print(
+                    f"AUDIT FAILED: Approved runtime directory does not exist: {directory}",
+                    file=sys.stderr,
+                )
+                return 1
+
         try:
-            with registered_dll_directory(dll_dir):
+            with registered_dll_directories((dll_dir, *approved_runtime_dirs)):
                 try:
                     import av
                 except ImportError as exc:
@@ -283,7 +300,7 @@ def main() -> int:
                     )
                     return 1
 
-                return run_audit(av, dll_dir, args.approved_runtime_dir)
+                return run_audit(av, dll_dir, approved_runtime_dirs)
         except RuntimeError as exc:
             print(f"AUDIT FAILED: {exc}", file=sys.stderr)
             return 1

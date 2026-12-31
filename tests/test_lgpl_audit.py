@@ -39,7 +39,7 @@ class FakePeFile:
 
 
 class DllAuditTests(unittest.TestCase):
-    def test_workflow_passes_only_verified_mingw_runtime_directory(self) -> None:
+    def test_workflow_resolves_and_passes_mingw_runtime_directory(self) -> None:
         workflow = (
             Path(__file__).parents[1]
             / ".github"
@@ -47,9 +47,17 @@ class DllAuditTests(unittest.TestCase):
             / "lgpl-pyav-build.yml"
         ).read_text(encoding="utf-8")
 
-        self.assertIn("--approved-runtime-dir $msys2Mingw64Bin", workflow)
-        self.assertIn("$msys2Mingw64Bin = 'C:\\msys64\\mingw64\\bin'", workflow)
-        self.assertIn("Test-Path -LiteralPath $msys2Mingw64Bin -PathType Container", workflow)
+        self.assertIn("steps.msys2.outputs.msys2-location", workflow)
+        self.assertIn("APPROVED_MINGW64_RUNTIME_DIR=", workflow)
+        self.assertIn("--approved-runtime-dir $approvedRuntimeDir", workflow)
+        self.assertIn("Test-Path -LiteralPath $approvedRuntimeDir -PathType Container", workflow)
+        self.assertIn("CANONICAL_RUNTIME_DIR=\"${APPROVED_MINGW64_RUNTIME_DIR:-}\"", workflow)
+        self.assertIn('if [[ "$MINGW64_RUNTIME_DIR" != "$CANONICAL_RUNTIME_DIR" ]];', workflow)
+        self.assertNotIn(
+            'printf \'APPROVED_MINGW64_RUNTIME_DIR=%s\\n\' "$MINGW64_RUNTIME_DIR" >> "$GITHUB_ENV"',
+            workflow,
+        )
+        self.assertNotIn("C:\\msys64\\mingw64\\bin", workflow)
         self.assertNotIn("--approved-runtime-dir $env:PATH", workflow)
 
     def test_missing_dependency_is_rejected(self) -> None:
@@ -247,6 +255,40 @@ class DllAuditTests(unittest.TestCase):
                     with audit_pyav_lgpl.registered_dll_directory(Path(directory)):
                         raise RuntimeError("boom")
                 handle.close.assert_called_once_with()
+
+    def test_multiple_dll_directory_handles_close_after_success_and_exception(self) -> None:
+        first_handle = Mock()
+        second_handle = Mock()
+        with TemporaryDirectory() as first, TemporaryDirectory() as second:
+            with patch.object(
+                audit_pyav_lgpl,
+                "register_dll_directory",
+                side_effect=[first_handle, second_handle],
+            ):
+                with audit_pyav_lgpl.registered_dll_directories(
+                    (Path(first), Path(second))
+                ):
+                    pass
+
+        first_handle.close.assert_called_once_with()
+        second_handle.close.assert_called_once_with()
+
+        first_handle.reset_mock()
+        second_handle.reset_mock()
+        with TemporaryDirectory() as first, TemporaryDirectory() as second:
+            with patch.object(
+                audit_pyav_lgpl,
+                "register_dll_directory",
+                side_effect=[first_handle, second_handle],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    with audit_pyav_lgpl.registered_dll_directories(
+                        (Path(first), Path(second))
+                    ):
+                        raise RuntimeError("boom")
+
+        first_handle.close.assert_called_once_with()
+        second_handle.close.assert_called_once_with()
 
 
 if __name__ == "__main__":
