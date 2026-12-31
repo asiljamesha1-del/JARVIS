@@ -359,7 +359,13 @@ jobs:
         run: |
           $py = Join-Path $env:RUNNER_TEMP 'pyav-build-venv\Scripts\python.exe'
           $env:PATH = "$($env:FFMPEG_INSTALL_DIR)\bin;$($env:PATH)"
-          & $py packaging\lgpl_build\audit_pyav_lgpl.py --dll-dir "$($env:FFMPEG_INSTALL_DIR)\bin" 2>&1 |
+          $msys2Mingw64Bin = 'C:\msys64\mingw64\bin'
+          if (-not (Test-Path -LiteralPath $msys2Mingw64Bin -PathType Container)) {
+            throw "Required MSYS2 MINGW64 runtime directory not found: $msys2Mingw64Bin"
+          }
+          & $py packaging\lgpl_build\audit_pyav_lgpl.py `
+            --dll-dir "$($env:FFMPEG_INSTALL_DIR)\bin" `
+            --approved-runtime-dir $msys2Mingw64Bin 2>&1 |
             Tee-Object -FilePath (Join-Path $env:LOG_DIR 'lgpl-audit.log')
           if ($LASTEXITCODE -ne 0) {
             throw 'LGPL binary audit failed.'
