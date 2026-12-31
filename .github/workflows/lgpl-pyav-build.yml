@@ -435,12 +435,20 @@ jobs:
         run: |
           $py = Join-Path $env:RUNNER_TEMP 'pyav-build-venv\Scripts\python.exe'
           $env:PATH = "$($env:FFMPEG_INSTALL_DIR)\bin;$($env:PATH)"
-          & $py packaging\lgpl_build\verify_audio_formats.py 2>&1 |
+          $approvedRuntimeDir = $env:APPROVED_MINGW64_RUNTIME_DIR
+          if ([string]::IsNullOrWhiteSpace($approvedRuntimeDir)) {
+            throw 'Approved MINGW64 runtime directory was not resolved.'
+          }
+          if (-not (Test-Path -LiteralPath $approvedRuntimeDir -PathType Container)) {
+            throw "Approved MINGW64 runtime directory not found: $approvedRuntimeDir"
+          }
+          & $py packaging\lgpl_build\verify_audio_formats.py `
+            --dll-dir "$($env:FFMPEG_INSTALL_DIR)\bin" `
+            --approved-runtime-dir $approvedRuntimeDir 2>&1 |
             Tee-Object -FilePath (Join-Path $env:LOG_DIR 'audio-verify.log')
           if ($LASTEXITCODE -ne 0) {
             throw 'Audio format verification failed.'
           }
-          & $py -c "import faster_whisper.audio; print('faster_whisper.audio import OK')"
 
       - name: Record artifact SHA-256 hashes
         run: |

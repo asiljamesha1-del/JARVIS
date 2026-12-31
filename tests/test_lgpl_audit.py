@@ -1,14 +1,28 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import importlib.util
+import inspect
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 MODULE_PATH = Path(__file__).parents[1] / "packaging" / "lgpl_build" / "audit_pyav_lgpl.py"
 SPEC = importlib.util.spec_from_file_location("audit_pyav_lgpl", MODULE_PATH)
 assert SPEC is not None and SPEC.loader is not None
 audit_pyav_lgpl = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(audit_pyav_lgpl)
+
+VERIFY_MODULE_PATH = (
+    Path(__file__).parents[1]
+    / "packaging"
+    / "lgpl_build"
+    / "verify_audio_formats.py"
+)
+VERIFY_SPEC = importlib.util.spec_from_file_location(
+    "verify_audio_formats", VERIFY_MODULE_PATH
+)
+assert VERIFY_SPEC is not None and VERIFY_SPEC.loader is not None
+verify_audio_formats = importlib.util.module_from_spec(VERIFY_SPEC)
+VERIFY_SPEC.loader.exec_module(verify_audio_formats)
 
 
 class FakePeFile:
@@ -59,6 +73,121 @@ class DllAuditTests(unittest.TestCase):
         )
         self.assertNotIn("C:\\msys64\\mingw64\\bin", workflow)
         self.assertNotIn("--approved-runtime-dir $env:PATH", workflow)
+
+    def test_verification_workflow_passes_explicit_runtime_directories(self) -> None:
+        workflow = (
+            Path(__file__).parents[1]
+            / ".github"
+            / "workflows"
+            / "lgpl-pyav-build.yml"
+        ).read_text(encoding="utf-8")
+
+        verification_step = workflow[
+            workflow.index("- name: Verify audio formats and faster-whisper compatibility"):
+            workflow.index("- name: Record artifact SHA-256 hashes")
+        ]
+        self.assertIn("--dll-dir \"$($env:FFMPEG_INSTALL_DIR)\\bin\"", verification_step)
+        self.assertIn("--approved-runtime-dir $approvedRuntimeDir", verification_step)
+        self.assertNotIn("--approved-runtime-dir $env:PATH", verification_step)
+
+    def test_verification_registration_failure_is_fail_closed(self) -> None:
+        with TemporaryDirectory() as directory:
+            with patch.object(
+                verify_audio_formats.os,
+                "add_dll_directory",
+                side_effect=OSError("denied"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Failed to register"):
+                    with verify_audio_formats.registered_dll_directories(
+                        [Path(directory)]
+                    ):
+                        pass
+
+    def test_verification_missing_directory_is_fail_closed(self) -> None:
+        missing = Path("/definitely/missing/lgpl-runtime")
+        with self.assertRaisesRegex(RuntimeError, "DLL directory does not exist"):
+            with verify_audio_formats.registered_dll_directories([missing]):
+                pass
+
+    def test_verification_handle_is_closed_after_success_and_exception(self) -> None:
+        handle = Mock()
+        with TemporaryDirectory() as directory:
+            with patch.object(
+                verify_audio_formats.os,
+                "add_dll_directory",
+                return_value=handle,
+            ):
+                with verify_audio_formats.registered_dll_directories([Path(directory)]):
+                    pass
+                handle.close.assert_called_once_with()
+
+        handle.reset_mock()
+        with TemporaryDirectory() as directory:
+            with patch.object(
+                verify_audio_formats.os,
+                "add_dll_directory",
+                return_value=handle,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    with verify_audio_formats.registered_dll_directories(
+                        [Path(directory)]
+                    ):
+                        raise RuntimeError("boom")
+                handle.close.assert_called_once_with()
+
+    def test_verification_registers_directory_before_import(self) -> None:
+        handle = Mock()
+        with TemporaryDirectory() as directory:
+            fake_av = Mock()
+            fake_av.open.side_effect = AssertionError("verification should not run")
+            with patch.object(
+                verify_audio_formats.os,
+                "add_dll_directory",
+                return_value=handle,
+            ) as add_directory:
+                with verify_audio_formats.registered_dll_directories(
+                    [Path(directory)]
+                ):
+                    add_directory.assert_called_once_with(str(Path(directory).resolve()))
+                    fake_av.open.assert_not_called()
+
+    def test_existing_audio_format_verification_behavior(self) -> None:
+        fake_av = Mock()
+        fake_av.open.return_value = MagicMock()
+        fake_av.time_base = 1_000_000
+        fake_av.formats_available = ("wav", "flac", "ogg", "webm", "mov", "mp3", "aac")
+        container = fake_av.open.return_value.__enter__.return_value
+        container.streams.audio = [object()]
+        container.duration = 1_000_000
+
+        result = verify_audio_formats.run_verification(
+            fake_av,
+            ("wav", "flac", "ogg", "webm", "mov", "mp3", "aac"),
+        )
+
+        self.assertEqual(result, 0)
+        fake_av.open.assert_called_once()
+        fake_av.audio.resampler.AudioResampler.assert_called_once_with(
+            format="s16", layout="mono", rate=16_000
+        )
+
+    def test_faster_whisper_import_is_part_of_registered_verification(self) -> None:
+        workflow = (
+            Path(__file__).parents[1]
+            / ".github"
+            / "workflows"
+            / "lgpl-pyav-build.yml"
+        ).read_text(encoding="utf-8")
+        verification_step = workflow[
+            workflow.index("- name: Verify audio formats and faster-whisper compatibility"):
+            workflow.index("- name: Record artifact SHA-256 hashes")
+        ]
+
+        self.assertNotIn("& $py -c \"import faster_whisper.audio", verification_step)
+        self.assertIn(
+            "verify_faster_whisper_import()",
+            inspect.getsource(verify_audio_formats.main),
+        )
 
     def test_missing_dependency_is_rejected(self) -> None:
         with TemporaryDirectory() as directory:
